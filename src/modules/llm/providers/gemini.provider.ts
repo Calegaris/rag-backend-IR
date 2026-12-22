@@ -1,7 +1,11 @@
 import { GoogleGenAI } from '@google/genai';
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { GenerateStructuredOptions, ILLMProvider } from '../llm.interface';
+import {
+  GenerateStructuredOptions,
+  ILLMProvider,
+  LLMGenerationResult,
+} from '../llm.interface';
 
 export const GEMINI_FALLBACK_MODELS = [
   'gemini-3.5-flash-lite',
@@ -23,6 +27,14 @@ export class GeminiProvider implements ILLMProvider {
   constructor(private readonly configService: ConfigService) {}
 
   async generateStructured<T>(options: GenerateStructuredOptions): Promise<T> {
+    const result = await this.generateStructuredWithMeta<T>(options);
+    return result.data;
+  }
+
+  async generateStructuredWithMeta<T>(
+    options: GenerateStructuredOptions,
+  ): Promise<LLMGenerationResult<T>> {
+    const startTime = Date.now();
     const apiKey =
       options.apiKeyOverride ||
       this.configService.get<string>('llm.apiKey') ||
@@ -87,7 +99,23 @@ export class GeminiProvider implements ILLMProvider {
         const cleanedText = this.cleanJsonText(rawText);
 
         try {
-          return JSON.parse(cleanedText) as T;
+          const parsed = JSON.parse(cleanedText) as T;
+          if (i > 0) {
+            this.logger.log(
+              `Fallback exitoso: solicitado '${initialModel}' → respondió '${currentModel}' (${i} reintento/s).`,
+            );
+          }
+          return {
+            data: parsed,
+            meta: {
+              providerName: this.providerName,
+              requestedModel: initialModel,
+              actualModel: currentModel,
+              fallbackAttempts: i,
+              latencyMs: Math.max(0, Date.now() - startTime),
+              temperature,
+            },
+          };
         } catch (error) {
           this.logger.error(
             `Error al parsear JSON devuelto por Gemini (${currentModel}). Contenido: ${cleanedText}`,

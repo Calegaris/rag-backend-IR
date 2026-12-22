@@ -169,4 +169,25 @@ describe('GeminiProvider', () => {
       }),
     ).rejects.toThrow('La respuesta del modelo Gemini');
   });
+
+  it('debe reportar requestedModel, actualModel y fallbackAttempts cuando ocurre fallback', async () => {
+    mockGenerateContent
+      .mockRejectedValueOnce({ status: 429, message: 'RESOURCE_EXHAUSTED' })
+      .mockResolvedValueOnce({
+        text: JSON.stringify({ ok: true }),
+      });
+
+    const result = await provider.generateStructuredWithMeta<{ ok: boolean }>({
+      systemPrompt: 'Sys',
+      userPrompt: 'Usr',
+      modelOverride: 'gemini-3.6-flash',
+    });
+
+    expect(result.data).toEqual({ ok: true });
+    expect(result.meta.providerName).toBe('gemini');
+    expect(result.meta.requestedModel).toBe('gemini-3.6-flash');
+    expect(result.meta.actualModel).not.toBe('gemini-3.6-flash');
+    expect(result.meta.fallbackAttempts).toBe(1);
+    expect(result.meta.latencyMs).toBeGreaterThanOrEqual(0);
+  });
 });
