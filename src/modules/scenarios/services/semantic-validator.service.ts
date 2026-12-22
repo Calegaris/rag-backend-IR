@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { LLMFactory } from '../../llm/llm.factory';
+import { callStructuredWithMeta } from '../../llm/llm.interface';
 import { DocType } from '../../rag/dto/rag-search.dto';
 import { RagService } from '../../rag/rag.service';
 import { ScenarioStructure } from '../parser/parser.types';
@@ -26,6 +27,8 @@ interface RawSemanticLLMResponse {
 
 export interface ValidateSemanticsOptions {
   projectName?: string;
+  knowledgeBaseId?: string;
+  useRag?: boolean;
   apiKeyOverride?: string;
   providerOverride?: string;
   modelOverride?: string;
@@ -36,6 +39,11 @@ export interface ValidateSemanticsResult {
   ragContextUsed: RagContextUsed;
   llmProvider: string;
   llmModel: string;
+  requestedModel: string;
+  actualModel: string;
+  fallbackAttempts: number;
+  latencyMs: number;
+  temperature: number;
 }
 
 const VALID_SEVERITIES: SemanticIssueSeverity[] = ['ERROR', 'WARNING', 'INFO'];
@@ -65,37 +73,71 @@ export class SemanticValidatorService {
     deterministicIssues: DeterministicIssue[] = [],
     options?: ValidateSemanticsOptions,
   ): Promise<ValidateSemanticsResult> {
+    const useRag = options?.useRag !== false;
     const projectName =
       options?.projectName?.trim() || 'Gestión de Documentos en Juzgado';
+    const knowledgeBaseId = options?.knowledgeBaseId?.trim() || undefined;
     const query = this.buildSemanticQuery(parsedScenario);
 
-    const [lelSearchResponse, marcoSearchResponse] = await Promise.all([
-      this.ragService.search(
-        {
-          query,
-          type: DocType.LEL,
-          projectName,
-          topK: 25,
-        },
-        options?.apiKeyOverride,
-      ),
-      this.ragService.search(
-        {
-          query,
-          type: DocType.MARCO_TEORICO,
-          topK: 6,
-        },
-        options?.apiKeyOverride,
-      ),
-    ]);
+    let lelResults: Array<any> = [];
+    let marcoResults: Array<any> = [];
 
-    const lelResults = lelSearchResponse?.results ?? [];
-    const marcoResults = marcoSearchResponse?.results ?? [];
+    if (useRag) {
+      const [lelSearchResponse, marcoSearchResponse] = await Promise.all([
+        this.ragService.search(
+          {
+            query,
+            type: DocType.LEL,
+            projectName,
+            topK: 25,
+          },
+          options?.apiKeyOverride,
+        ),
+        this.ragService.search(
+          {
+            query,
+            type: DocType.MARCO_TEORICO,
+            ...(knowledgeBaseId ? { knowledgeBaseId } : {}),
+            topK: 6,
+          },
+          options?.apiKeyOverride,
+        ),
+      ]);
+
+      lelResults = lelSearchResponse?.results ?? [];
+      marcoResults = marcoSearchResponse?.results ?? [];
+    }
 
     const lelSymbols = this.extractLelSymbols(lelResults);
+    const sources = [
+      ...marcoResults.map((r) => ({
+        chunkId: String(r.id || ''),
+        documentTitle: String(r.documentTitle || 'Base Documental'),
+        scope: String(r.scope || 'METODOLOGIA'),
+        similarity: Number(r.similarity ?? 0),
+        sectionHeading:
+          typeof r.metadata?.sectionHeading === 'string'
+            ? r.metadata.sectionHeading
+            : undefined,
+        contentPreview: String(r.content || '').slice(0, 320),
+      })),
+      ...lelResults.map((r) => ({
+        chunkId: String(r.id || ''),
+        documentTitle: String(r.documentTitle || 'LEL'),
+        scope: 'LEL_DOMINIO',
+        similarity: Number(r.similarity ?? 0),
+        symbolName:
+          typeof r.metadata?.symbolName === 'string'
+            ? r.metadata.symbolName
+            : undefined,
+        contentPreview: String(r.content || '').slice(0, 320),
+      })),
+    ];
+
     const ragContextUsed: RagContextUsed = {
       marcoTeoricoChunks: marcoResults.length,
       lelSymbols,
+      ...(useRag && sources.length > 0 ? { sources } : {}),
     };
 
     const provider = this.llmFactory.getProvider(options?.providerOverride);
@@ -104,33 +146,47 @@ export class SemanticValidatorService {
       this.configService.get<string>('llm.model') ||
       'gemini-3.6-flash';
 
-    const systemPrompt = this.buildSystemPrompt();
-    const userPrompt = this.buildUserPrompt(
-      parsedScenario,
-      deterministicIssues,
-      lelResults.map((r) => r.content),
-      marcoResults.map((r) => r.content),
-    );
+    const systemPrompt = useRag
+      ? this.buildSystemPrompt()
+      : this.buildNoRagSystemPrompt();
+    const userPrompt = useRag
+      ? this.buildUserPrompt(
+          parsedScenario,
+          deterministicIssues,
+          lelResults.map((r) => r.content),
+          marcoResults.map((r) => r.content),
+        )
+      : this.buildUserPrompt(parsedScenario, deterministicIssues, [], []);
 
     this.logger.log(
-      `Executing hybrid RAG semantic validation for scenario '${parsedScenario.title || 'Sin título'}' using ${provider.providerName} (${llmModel})`,
+      `Executing ${useRag ? 'hybrid RAG' : 'LLM_NO_RAG ablation'} semantic validation for scenario '${parsedScenario.title || 'Sin título'}' using ${provider.providerName} (${llmModel})`,
     );
 
-    const rawOutput = await provider.generateStructured<RawSemanticLLMResponse>({
-      systemPrompt,
-      userPrompt,
-      apiKeyOverride: options?.apiKeyOverride,
-      modelOverride: llmModel,
-      temperature: 0.1,
-    });
+    const llmResult = await callStructuredWithMeta<RawSemanticLLMResponse>(
+      provider,
+      {
+        systemPrompt,
+        userPrompt,
+        apiKeyOverride: options?.apiKeyOverride,
+        modelOverride: llmModel,
+        temperature: 0.1,
+      },
+      llmModel,
+    );
 
-    const issues = this.normalizeSemanticIssues(rawOutput?.issues);
+    const issues = this.normalizeSemanticIssues(llmResult.data?.issues);
+    const meta = llmResult.meta;
 
     return {
       issues,
       ragContextUsed,
-      llmProvider: provider.providerName,
-      llmModel,
+      llmProvider: meta.providerName,
+      llmModel: meta.actualModel,
+      requestedModel: meta.requestedModel,
+      actualModel: meta.actualModel,
+      fallbackAttempts: meta.fallbackAttempts,
+      latencyMs: meta.latencyMs,
+      temperature: meta.temperature,
     };
   }
 
@@ -214,13 +270,13 @@ Tu misión es realizar una VALIDACIÓN SEMÁNTICA PROFUNDA de un escenario utili
 
 IMPORTANTE:
 - NO repitas ni dupliques los errores sintácticos o determinísticos ya detectados por el parser de expresiones regulares (que se te informan en el prompt).
-- REGLA CRÍTICA SOBRE EL ACTOR 'Sistema': En los Escenarios Futuros (type: 'FUTURO'), el 'Sistema' (o 'Sistema EJE') ES un Actor válido y obligatorio en la lista de Actores según el Marco Teórico de Hadad, aunque no figure como Sujeto en el LEL del dominio. NUNCA reportes un error o warning de SEM_LEL_CONSISTENCY porque 'Sistema' figure en Actores en un escenario FUTURO.
+- REGLA CRÍTICA SOBRE EL ACTOR 'Sistema': En los Escenarios Futuros (type: 'FUTURO'), el 'Sistema' (o el nombre del sistema bajo estudio) ES un Actor válido y obligatorio en la lista de Actores según el Marco Teórico de Hadad, aunque no figure como Sujeto en el LEL del dominio. NUNCA reportes un error o warning de SEM_LEL_CONSISTENCY porque el sistema bajo estudio figure en Actores en un escenario FUTURO.
 - Evalúa ÚNICAMENTE aspectos semánticos, conceptuales y de consistencia de dominio en las siguientes 6 dimensiones:
 
 1. Consistencia con el LEL ("SEM_LEL_CONSISTENCY"):
-   - ¿Los Actores declarados corresponden a símbolos de categoría "Sujeto" en el LEL (recordando que en escenarios FUTURO el 'Sistema' o 'Sistema EJE' es un Actor válido y obligatorio aunque no esté en el LEL)?
+   - ¿Los Actores declarados corresponden a símbolos de categoría "Sujeto" en el LEL (recordando que en escenarios FUTURO el actor 'Sistema' es válido y obligatorio aunque no esté en el LEL)?
    - ¿Los Recursos declarados corresponden a símbolos de categoría "Objeto" en el LEL?
-   - Cuando un Recurso declarado no pertenezca a la categoría 'Objeto' en el LEL (por ejemplo, si figura como 'Verbo' o 'Estado', como ocurre con 'Proceso Judicial'), repórtalo consistentemente con severidad 'WARNING' y sugiere reemplazarlo o reclasificarlo en el LEL, evitando marcarlo como 'ERROR' para mantener determinismo en la validez global.
+   - Cuando un Recurso declarado no pertenezca a la categoría 'Objeto' en el LEL (por ejemplo, si figura como 'Verbo' o 'Estado'), repórtalo consistentemente con severidad 'WARNING' y sugiere reemplazarlo o reclasificarlo en el LEL, evitando marcarlo como 'ERROR' para mantener determinismo en la validez global.
    - ¿Se utilizan sinónimos informales o términos ajenos al dominio cuando existe un Símbolo LEL específico recuperado?
    - ¿Las acciones de los episodios contradicen la Noción o el Impacto de los símbolos del LEL?
 
@@ -255,6 +311,31 @@ DEBES RESPONDER EXCLUSIVAMENTE UN OBJETO JSON con este esquema exacto:
       "message": "Descripción clara y precisa del problema semántico detectado.",
       "suggestion": "Sugerencia concreta de corrección alineada al LEL y Marco Teórico.",
       "ragReference": "Referencia al Símbolo LEL o Sección del Marco Teórico aplicada.",
+      "episodeNumber": 1
+    }
+  ]
+}`;
+  }
+
+  private buildNoRagSystemPrompt(): string {
+    return `Eres un Auditor Académico Experto en Ingeniería de Requisitos (Método de Escenarios y LEL de Hadad y Calegari) ejecutando una evaluación BASELINE SIN RAG (sin acceso a base vectorial externa ni glosario LEL recuperado).
+
+IMPORTANTE:
+- NO repitas ni dupliques los errores sintácticos o determinísticos ya detectados por el parser (informados en el prompt).
+- Evalúa el escenario utilizando exclusivamente tu criterio metodológico general en las mismas 6 dimensiones: SEM_LEL_CONSISTENCY, SEM_OBJECTIVE_FORMULATION, SEM_PRECONDITION_REDUNDANCY, SEM_WHAT_VS_HOW, SEM_EXCEPTION_TREATMENT y SEM_COHERENCE.
+- En "ragReference" indica exactamente "Sin RAG (baseline LLM puro)".
+- Si el escenario no presenta defectos semánticos, devuelve "issues": [].
+
+DEBES RESPONDER EXCLUSIVAMENTE UN OBJETO JSON con este esquema exacto:
+{
+  "issues": [
+    {
+      "code": "SEM_LEL_CONSISTENCY | SEM_OBJECTIVE_FORMULATION | SEM_PRECONDITION_REDUNDANCY | SEM_WHAT_VS_HOW | SEM_EXCEPTION_TREATMENT | SEM_COHERENCE",
+      "severity": "ERROR | WARNING | INFO",
+      "component": "TITULO | OBJETIVO | CONTEXTO | ACTORES | RECURSOS | EPISODIOS | EXCEPCIONES | LEL",
+      "message": "Descripción clara del problema semántico detectado.",
+      "suggestion": "Sugerencia concreta de corrección.",
+      "ragReference": "Sin RAG (baseline LLM puro)",
       "episodeNumber": 1
     }
   ]

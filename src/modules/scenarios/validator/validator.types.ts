@@ -4,6 +4,11 @@ export type DefectType = 'O' | 'E' | 'D' | 'A';
 export type AcademicSeverity = 'A' | 'M' | 'B';
 export type IssueSeverity = 'ERROR' | 'WARNING';
 
+export type EvaluationMode =
+  | 'DETERMINISTIC_ONLY'
+  | 'LLM_NO_RAG'
+  | 'HYBRID_RAG';
+
 export type ScenarioField =
   | 'Título'
   | 'Objetivo'
@@ -56,9 +61,32 @@ export interface SemanticValidationIssue {
   episodeNumber?: number;
 }
 
+export interface RagRetrievedSourceItem {
+  chunkId: string;
+  documentTitle: string;
+  scope: string;
+  similarity: number;
+  symbolName?: string;
+  sectionHeading?: string;
+  contentPreview: string;
+}
+
 export interface RagContextUsed {
   marcoTeoricoChunks: number;
   lelSymbols: string[];
+  sources?: RagRetrievedSourceItem[];
+}
+
+export interface ExecutionMetadata {
+  evaluationMode: EvaluationMode;
+  knowledgeBaseId?: string | null;
+  knowledgeBaseName?: string | null;
+  llmProvider?: string | null;
+  requestedModel?: string | null;
+  actualModel?: string | null;
+  fallbackAttempts?: number;
+  temperature?: number | null;
+  latencyMs?: number;
 }
 
 export interface ValidationSummary {
@@ -69,6 +97,7 @@ export interface ValidationSummary {
 }
 
 export interface ValidationReport {
+  experimentId?: string;
   scenarioTitle: string;
   isValid: boolean;
   summary: ValidationSummary;
@@ -78,4 +107,6 @@ export interface ValidationReport {
     semantic: SemanticValidationIssue[];
   };
   ragContextUsed?: RagContextUsed;
+  evaluationMode?: EvaluationMode;
+  executionMeta?: ExecutionMetadata;
 }

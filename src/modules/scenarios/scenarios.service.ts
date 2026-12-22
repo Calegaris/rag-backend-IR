@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -16,9 +16,16 @@ import {
 import { ValidateScenarioDto } from './dto/validate-scenario.dto';
 import { MarkdownParserService } from './parser/markdown-parser.service';
 import { ScenarioStructure } from './parser/parser.types';
+import {
+  ExperimentService,
+  resolveEvaluationMode,
+} from './services/experiment.service';
 import { SemanticValidatorService } from './services/semantic-validator.service';
 import { DeterministicValidatorService } from './validator/deterministic-validator.service';
-import { ValidationReport } from './validator/validator.types';
+import {
+  ExecutionMetadata,
+  ValidationReport,
+} from './validator/validator.types';
 
 interface RawExtractLLMOutput {
   scenarios: Array<{
@@ -41,6 +48,7 @@ export class ScenariosService {
     private readonly prisma: PrismaService,
     private readonly llmFactory: LLMFactory,
     private readonly configService: ConfigService,
+    @Optional() private readonly experimentService?: ExperimentService,
   ) {}
 
   parse(dto: ParseScenarioDto): ScenarioStructure {
@@ -55,11 +63,21 @@ export class ScenariosService {
       modelOverride?: string;
     },
   ): Promise<ValidationReport> {
+    const startTime = Date.now();
     const parsedScenario = this.parser.parse(dto.rawMarkdown);
     const report = this.deterministicValidator.validate(parsedScenario);
 
-    const shouldRunSemantic = dto.enableSemantic !== false;
+    const evaluationMode = resolveEvaluationMode(
+      dto.evaluationMode,
+      dto.enableSemantic,
+    );
+    const shouldRunSemantic = evaluationMode !== 'DETERMINISTIC_ONLY';
+    const useRag = evaluationMode === 'HYBRID_RAG';
     let llmProviderUsed: string | null = null;
+    let executionMeta: ExecutionMetadata = {
+      evaluationMode,
+      knowledgeBaseId: dto.knowledgeBaseId ?? null,
+    };
 
     if (shouldRunSemantic) {
       const semanticResult = await this.semanticValidator.validateSemantics(
@@ -67,6 +85,8 @@ export class ScenariosService {
         report.validations.deterministic,
         {
           projectName: dto.projectName,
+          knowledgeBaseId: dto.knowledgeBaseId,
+          useRag,
           ...options,
         },
       );
@@ -76,6 +96,17 @@ export class ScenariosService {
       report.summary.semanticIssuesCount = semanticResult.issues.length;
       llmProviderUsed = semanticResult.llmProvider;
 
+      executionMeta = {
+        ...executionMeta,
+        llmProvider: semanticResult.llmProvider,
+        requestedModel:
+          semanticResult.requestedModel || semanticResult.llmModel,
+        actualModel: semanticResult.actualModel || semanticResult.llmModel,
+        fallbackAttempts: semanticResult.fallbackAttempts ?? 0,
+        temperature: semanticResult.temperature ?? 0.1,
+        latencyMs: semanticResult.latencyMs ?? 0,
+      };
+
       const semanticErrorsCount = semanticResult.issues.filter(
         (issue) => issue.severity === 'ERROR',
       ).length;
@@ -84,6 +115,64 @@ export class ScenariosService {
         report.summary.syntaxErrorsCount === 0 &&
         report.summary.structuralErrorsCount === 0 &&
         semanticErrorsCount === 0;
+    }
+
+    const totalExecutionTimeMs = Math.max(0, Date.now() - startTime);
+    executionMeta.latencyMs = executionMeta.latencyMs || totalExecutionTimeMs;
+    const kbName = this.experimentService
+      ? await this.experimentService.resolveKnowledgeBaseName(
+          dto.knowledgeBaseId,
+        )
+      : null;
+    executionMeta.knowledgeBaseName = kbName;
+
+    report.evaluationMode = evaluationMode;
+    report.executionMeta = executionMeta;
+
+    if (this.experimentService) {
+      const singleSuiteSnapshot = {
+        projectName: dto.projectName || 'Sin proyecto',
+        totalScenarios: 1,
+        validScenariosCount: report.isValid ? 1 : 0,
+        invalidScenariosCount: report.isValid ? 0 : 1,
+        executionTimeMs: totalExecutionTimeMs,
+        executionMeta,
+        scenarios: [
+          {
+            scenarioNumber: parsedScenario.scenarioNumber ?? 1,
+            title: report.scenarioTitle || parsedScenario.title,
+            type: parsedScenario.rawRole || parsedScenario.type,
+            isValid: report.isValid,
+            summary: report.summary,
+            validations: report.validations,
+            ragContextUsed: report.ragContextUsed,
+            executionTimeMs: totalExecutionTimeMs,
+          },
+        ],
+      };
+
+      report.experimentId = await this.experimentService.saveExperimentRun({
+        label: dto.label,
+        runType: 'SINGLE',
+        projectName: dto.projectName || 'Sin proyecto',
+        knowledgeBaseId: dto.knowledgeBaseId ?? null,
+        knowledgeBaseName: kbName,
+        evaluationMode,
+        llmProvider: executionMeta.llmProvider,
+        requestedModel: executionMeta.requestedModel,
+        actualModel: executionMeta.actualModel,
+        fallbackAttempts: executionMeta.fallbackAttempts ?? 0,
+        temperature: executionMeta.temperature,
+        totalScenarios: 1,
+        validScenariosCount: report.isValid ? 1 : 0,
+        invalidScenariosCount: report.isValid ? 0 : 1,
+        totalSyntaxErrors: report.summary.syntaxErrorsCount,
+        totalStructuralErrors: report.summary.structuralErrorsCount,
+        totalWarnings: report.summary.warningsCount,
+        totalSemanticIssues: report.summary.semanticIssuesCount,
+        executionTimeMs: totalExecutionTimeMs,
+        resultsJson: singleSuiteSnapshot,
+      });
     }
 
     try {
@@ -390,6 +479,7 @@ Episodios:
         validationReport.validations.deterministic,
         {
           projectName: dto.projectName,
+          knowledgeBaseId: dto.knowledgeBaseId,
           ...options,
         },
       );

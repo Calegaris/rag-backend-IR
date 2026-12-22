@@ -1,4 +1,5 @@
-import { IsBoolean, IsNotEmpty, IsOptional, IsString } from 'class-validator';
+import { IsBoolean, IsIn, IsNotEmpty, IsOptional, IsString } from 'class-validator';
+import { EvaluationMode } from '../validator/validator.types';
 
 export class ValidateScenarioDto {
   @IsString({ message: 'rawMarkdown debe ser una cadena de texto' })
@@ -10,6 +11,19 @@ export class ValidateScenarioDto {
   enableSemantic?: boolean;
 
   @IsOptional()
+  @IsString()
+  @IsIn(['DETERMINISTIC_ONLY', 'LLM_NO_RAG', 'HYBRID_RAG'])
+  evaluationMode?: EvaluationMode;
+
+  @IsOptional()
   @IsString({ message: 'projectName debe ser una cadena de texto' })
   projectName?: string;
+
+  @IsOptional()
+  @IsString({ message: 'knowledgeBaseId debe ser una cadena de texto' })
+  knowledgeBaseId?: string;
+
+  @IsOptional()
+  @IsString()
+  label?: string;
 }

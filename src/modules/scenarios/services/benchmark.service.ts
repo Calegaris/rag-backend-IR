@@ -1,4 +1,4 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
 import { RunBenchmarkDto } from '../dto/run-benchmark.dto';
@@ -6,10 +6,16 @@ import { MarkdownParserService } from '../parser/markdown-parser.service';
 import { DeterministicValidatorService } from '../validator/deterministic-validator.service';
 import {
   DeterministicIssue,
+  EvaluationMode,
+  ExecutionMetadata,
   RagContextUsed,
   SemanticValidationIssue,
   ValidationSummary,
 } from '../validator/validator.types';
+import {
+  ExperimentService,
+  resolveEvaluationMode,
+} from './experiment.service';
 import { SemanticValidatorService } from './semantic-validator.service';
 
 export interface BenchmarkScenarioReport {
@@ -27,7 +33,12 @@ export interface BenchmarkScenarioReport {
 }
 
 export interface BenchmarkSuiteReport {
+  experimentId?: string;
   projectName: string;
+  knowledgeBaseId?: string | null;
+  knowledgeBaseName?: string | null;
+  evaluationMode?: EvaluationMode;
+  executionMeta?: ExecutionMetadata;
   totalScenarios: number;
   validScenariosCount: number;
   invalidScenariosCount: number;
@@ -53,6 +64,7 @@ export class BenchmarkService {
     private readonly parser: MarkdownParserService,
     private readonly deterministicValidator: DeterministicValidatorService,
     private readonly semanticValidator: SemanticValidatorService,
+    @Optional() private readonly experimentService?: ExperimentService,
   ) {}
 
   async runBenchmark(
@@ -67,7 +79,19 @@ export class BenchmarkService {
 
     const projectName =
       dto?.projectName?.trim() || 'Gestión de Documentos en Juzgado';
-    const shouldRunSemantic = dto?.enableSemantic !== false;
+    const knowledgeBaseId = dto?.knowledgeBaseId?.trim() || undefined;
+    const evaluationMode = resolveEvaluationMode(
+      dto?.evaluationMode,
+      dto?.enableSemantic,
+    );
+    const shouldRunSemantic = evaluationMode !== 'DETERMINISTIC_ONLY';
+    const useRag = evaluationMode === 'HYBRID_RAG';
+
+    let llmProvider: string | null = null;
+    let requestedModel: string | null = null;
+    let actualModel: string | null = null;
+    let totalFallbackAttempts = 0;
+    let temperature: number | null = null;
 
     const rawMarkdown =
       dto?.rawMarkdown && dto.rawMarkdown.trim().length > 0
@@ -90,6 +114,8 @@ export class BenchmarkService {
           report.validations.deterministic,
           {
             projectName,
+            knowledgeBaseId,
+            useRag,
             ...options,
           },
         );
@@ -97,6 +123,16 @@ export class BenchmarkService {
         report.validations.semantic = semanticResult.issues;
         report.ragContextUsed = semanticResult.ragContextUsed;
         report.summary.semanticIssuesCount = semanticResult.issues.length;
+
+        llmProvider = semanticResult.llmProvider || llmProvider;
+        requestedModel =
+          semanticResult.requestedModel ||
+          semanticResult.llmModel ||
+          requestedModel;
+        actualModel =
+          semanticResult.actualModel || semanticResult.llmModel || actualModel;
+        totalFallbackAttempts += semanticResult.fallbackAttempts ?? 0;
+        temperature = semanticResult.temperature ?? temperature;
 
         const semanticErrorsCount = semanticResult.issues.filter(
           (issue) => issue.severity === 'ERROR',
@@ -144,13 +180,28 @@ export class BenchmarkService {
     );
 
     const totalExecutionTimeMs = Math.max(0, Date.now() - startSuiteTime);
+    const knowledgeBaseName = this.experimentService
+      ? await this.experimentService.resolveKnowledgeBaseName(knowledgeBaseId)
+      : null;
 
-    this.logger.log(
-      `Benchmark completed for '${projectName}': ${scenarioReports.length} scenarios (${validScenariosCount} valid, ${invalidScenariosCount} invalid) in ${totalExecutionTimeMs}ms`,
-    );
+    const executionMeta: ExecutionMetadata = {
+      evaluationMode,
+      knowledgeBaseId: knowledgeBaseId ?? null,
+      knowledgeBaseName,
+      llmProvider,
+      requestedModel,
+      actualModel,
+      fallbackAttempts: totalFallbackAttempts,
+      temperature,
+      latencyMs: totalExecutionTimeMs,
+    };
 
-    return {
+    const suiteReport: BenchmarkSuiteReport = {
       projectName,
+      knowledgeBaseId: knowledgeBaseId ?? null,
+      knowledgeBaseName,
+      evaluationMode,
+      executionMeta,
       totalScenarios: scenarioReports.length,
       validScenariosCount,
       invalidScenariosCount,
@@ -161,6 +212,37 @@ export class BenchmarkService {
       executionTimeMs: totalExecutionTimeMs,
       scenarios: scenarioReports,
     };
+
+    if (this.experimentService) {
+      suiteReport.experimentId = await this.experimentService.saveExperimentRun({
+        label: dto?.label,
+        runType: 'BENCHMARK',
+        projectName,
+        knowledgeBaseId: knowledgeBaseId ?? null,
+        knowledgeBaseName,
+        evaluationMode,
+        llmProvider,
+        requestedModel,
+        actualModel,
+        fallbackAttempts: totalFallbackAttempts,
+        temperature,
+        totalScenarios: suiteReport.totalScenarios,
+        validScenariosCount,
+        invalidScenariosCount,
+        totalSyntaxErrors,
+        totalStructuralErrors,
+        totalWarnings,
+        totalSemanticIssues,
+        executionTimeMs: totalExecutionTimeMs,
+        resultsJson: suiteReport,
+      });
+    }
+
+    this.logger.log(
+      `Benchmark completed for '${projectName}' (${evaluationMode}): ${scenarioReports.length} scenarios (${validScenariosCount} valid, ${invalidScenariosCount} invalid) in ${totalExecutionTimeMs}ms`,
+    );
+
+    return suiteReport;
   }
 
   splitIntoScenarioBlocks(rawMarkdown: string): string[] {

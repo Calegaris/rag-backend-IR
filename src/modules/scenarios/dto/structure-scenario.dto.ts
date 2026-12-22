@@ -15,6 +15,10 @@ export class StructureScenarioDto {
   @IsNotEmpty()
   projectName: string;
 
+  @IsString()
+  @IsOptional()
+  knowledgeBaseId?: string;
+
   @IsNumber()
   @IsNotEmpty()
   scenarioNumber: number;

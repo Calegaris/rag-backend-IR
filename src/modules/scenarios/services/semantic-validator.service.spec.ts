@@ -225,15 +225,40 @@ describe('SemanticValidatorService', () => {
       }),
     );
 
-    expect(result.ragContextUsed).toEqual({
+    expect(result.ragContextUsed).toMatchObject({
       marcoTeoricoChunks: 2,
       lelSymbols: ['Documento', 'Escribiente'],
     });
+    expect(result.ragContextUsed.sources).toHaveLength(5);
+    expect(result.ragContextUsed.sources?.[0]).toMatchObject({
+      chunkId: 'mt-1',
+      similarity: 0.89,
+      scope: 'METODOLOGIA',
+    });
     expect(result.llmProvider).toBe('gemini');
+    expect(result.requestedModel).toBe('gemini-3.6-flash');
+    expect(result.actualModel).toBe('gemini-3.6-flash');
+    expect(result.fallbackAttempts).toBe(0);
     expect(result.issues).toHaveLength(3);
     expect(result.issues[0].code).toBe('SEM_LEL_CONSISTENCY');
     expect(result.issues[1].code).toBe('SEM_PRECONDITION_REDUNDANCY');
     expect(result.issues[1].episodeNumber).toBe(1);
     expect(result.issues[2].code).toBe('SEM_WHAT_VS_HOW');
+  });
+
+  it('should skip pgvector RAG search when useRag is false (LLM_NO_RAG ablation mode)', async () => {
+    mockLLMProvider.generateStructured.mockResolvedValueOnce({ issues: [] });
+
+    const result = await service.validateSemantics(sampleScenario, [], {
+      useRag: false,
+      projectName: 'Juzgado',
+    });
+
+    expect(mockRagService.search).not.toHaveBeenCalled();
+    expect(result.ragContextUsed).toEqual({
+      marcoTeoricoChunks: 0,
+      lelSymbols: [],
+    });
+    expect(result.issues).toEqual([]);
   });
 });

@@ -35,6 +35,12 @@ export class DeterministicValidatorService {
     // 8. CHK-ACTORES-MENCION: Mención de Actores en Episodios
     this.checkActorsMention(scenario, issues);
 
+    // 9. CHK-RECURSOS-MENCION: Mención de Recursos en Episodios
+    this.checkResourcesMention(scenario, issues);
+
+    // 10. CHK-05-OBJETIVO-INFINITIVO: Objetivo redactado con verbo inicial en infinitivo
+    this.checkObjectiveInfinitive(scenario, issues);
+
     const errorIssues = issues.filter((i) => i.severity === 'ERROR');
     const isValid = errorIssues.length === 0;
 
@@ -415,5 +421,67 @@ export class DeterministicValidatorService {
         });
       }
     });
+  }
+
+  // 9. Mención de Recursos en Episodios
+  private checkResourcesMention(scenario: ScenarioStructure, issues: DeterministicIssue[]): void {
+    const isIntegrator = scenario.type === 'INTEGRADOR' || scenario.rawRole === 'INTEGRADOR';
+    if (isIntegrator || !scenario.resources || scenario.resources.length === 0) return;
+
+    const allSubScenarios =
+      scenario.episodes &&
+      scenario.episodes.length > 0 &&
+      scenario.episodes.every((ep) => ep.type === 'SUB_SCENARIO');
+    if (allSubScenarios) return;
+
+    const episodesCorpus = (scenario.episodes || []).map((e) => e.rawText).join(' ');
+    const exceptionsCorpus = (scenario.exceptions || []).map((e) => `${e.causa} ${e.tratamiento}`).join(' ');
+    const fullText = `${episodesCorpus} ${exceptionsCorpus}`.toLowerCase();
+
+    scenario.resources.forEach((resource) => {
+      const resourceLower = resource.toLowerCase().trim();
+      if (!resourceLower) return;
+
+      if (!fullText.includes(resourceLower)) {
+        issues.push({
+          ruleId: 'CHK-RECURSOS-MENCION',
+          itemControl:
+            'Controlar correspondencia biyectiva entre los Recursos declarados y los utilizados en los episodios',
+          defectType: 'D',
+          academicSeverity: 'B',
+          severity: 'WARNING',
+          field: 'Recursos',
+          message: `Recurso "${resource}" declarado pero no mencionado en episodios o excepciones.`,
+          suggestion: 'Confirmar si el recurso interviene en algún episodio o eliminarlo de la lista de Recursos.',
+        });
+      }
+    });
+  }
+
+  // 10. Verbo inicial en infinitivo en el Objetivo
+  private checkObjectiveInfinitive(scenario: ScenarioStructure, issues: DeterministicIssue[]): void {
+    if (!scenario.objective || scenario.objective.trim() === '') return;
+
+    const cleanObjective = scenario.objective
+      .trim()
+      .replace(/^["'“”«»]+/, '')
+      .replace(/^[•\-*]\s*/, '');
+    const firstWord = cleanObjective.split(/\s+/)[0]?.replace(/[^a-záéíóúüñA-ZÁÉÍÓÚÜÑ]/g, '').toLowerCase() || '';
+    if (!firstWord) return;
+
+    const looksInfinitive = /(ar|er|ir|arse|erse|irse)$/.test(firstWord);
+    if (!looksInfinitive) {
+      issues.push({
+        ruleId: 'CHK-05-OBJETIVO-INFINITIVO',
+        itemControl:
+          'Controlar que el Objetivo comience con un verbo en infinitivo y exprese el propósito del escenario',
+        defectType: 'E',
+        academicSeverity: 'B',
+        severity: 'WARNING',
+        field: 'Objetivo',
+        message: `El Objetivo comienza con "${firstWord}", que no parece ser un verbo en infinitivo (-ar, -er, -ir).`,
+        suggestion: 'Redactar el Objetivo comenzando con un verbo en infinitivo (ej: "Permitir...", "Registrar...", "Gestionar...").',
+      });
+    }
   }
 }
