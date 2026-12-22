@@ -23,6 +23,29 @@ export interface LelChunkMetadata {
   impacto: string;
 }
 
+export interface GeneralDocumentChunkOptions {
+  title?: string;
+  scope?: string;
+  sourceFormat?: string;
+  knowledgeBaseName?: string;
+  chunkSize?: number;
+  overlap?: number;
+}
+
+export interface GeneralDocumentChunkMetadata {
+  sourceType: string;
+  documentScope: string;
+  sourceFormat: string;
+  docId: string;
+  filename: string;
+  title: string;
+  category: string;
+  sectionHeading: string;
+  chunkIndex: number;
+  totalChunks: number;
+  knowledgeBaseName?: string;
+}
+
 export interface RagChunk<TMetadata = Record<string, any>> {
   content: string;
   metadata: TMetadata;
@@ -643,6 +666,124 @@ export class ChunkingService {
       },
       body,
     };
+  }
+
+  chunkGeneralDocument(
+    filename: string,
+    rawText: string,
+    options?: GeneralDocumentChunkOptions,
+  ): RagChunk<GeneralDocumentChunkMetadata>[] {
+    if (!rawText || rawText.trim() === '') {
+      return [];
+    }
+
+    const normalized = rawText.replace(/\r\n/g, '\n').trim();
+    const scope = options?.scope || 'DOCUMENTACION_GENERAL';
+    const sourceFormat = options?.sourceFormat || 'md';
+    const chunkSize = options?.chunkSize ?? 1500;
+    const overlap = Math.min(options?.overlap ?? 200, Math.floor(chunkSize / 3));
+    const docId = filename.replace(/\.[^.]+$/, '');
+    const title = options?.title?.trim() || docId;
+    const sourceType =
+      scope === 'METODOLOGIA' ? 'MARCO_TEORICO' : scope;
+
+    const categoryLabel =
+      scope === 'METODOLOGIA'
+        ? 'Metodología'
+        : scope === 'ESCENARIOS_REF'
+          ? 'Escenarios de Referencia'
+          : 'Documentación General';
+
+    // Prefer heading-based chunking when Markdown headings are present
+    const hasMarkdownHeadings = /^##\s+/m.test(normalized);
+    if (hasMarkdownHeadings) {
+      const mdChunks = this.chunkMarcoTeoricoFile(filename, normalized);
+      if (mdChunks.length > 0) {
+        return mdChunks.map((chunk, idx) => ({
+          content:
+            scope === 'METODOLOGIA'
+              ? chunk.content
+              : `[${categoryLabel}: ${title} | Sección: ${chunk.metadata.sectionHeading}]\n${chunk.content.replace(/^\[Marco Teórico:[^\n]*\]\n/, '')}`,
+          metadata: {
+            sourceType,
+            documentScope: scope,
+            sourceFormat,
+            docId: chunk.metadata.docId || docId,
+            filename,
+            title: options?.title?.trim() || chunk.metadata.title || title,
+            category: chunk.metadata.category || categoryLabel,
+            sectionHeading: chunk.metadata.sectionHeading,
+            chunkIndex: idx + 1,
+            totalChunks: mdChunks.length,
+            knowledgeBaseName: options?.knowledgeBaseName,
+          },
+        }));
+      }
+    }
+
+    // Paragraph-aware sliding window chunking for PDF, DOCX, TXT, or headingless MD
+    const paragraphs = normalized
+      .split(/\n\s*\n+/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+
+    const units: string[] = [];
+    for (const para of paragraphs) {
+      if (para.length <= chunkSize) {
+        units.push(para);
+      } else {
+        let start = 0;
+        while (start < para.length) {
+          const end = Math.min(start + chunkSize, para.length);
+          const slice = para.slice(start, end).trim();
+          if (slice) units.push(slice);
+          if (end >= para.length) break;
+          start = Math.max(end - overlap, start + 1);
+        }
+      }
+    }
+
+    const rawChunks: string[] = [];
+    let current = '';
+
+    for (const unit of units) {
+      if (!current) {
+        current = unit;
+        continue;
+      }
+
+      if (current.length + 2 + unit.length <= chunkSize) {
+        current = `${current}\n\n${unit}`;
+      } else {
+        rawChunks.push(current);
+        const tail = overlap > 0 ? current.slice(-overlap).trim() : '';
+        current = tail ? `${tail}\n\n${unit}` : unit;
+      }
+    }
+
+    if (current.trim()) {
+      rawChunks.push(current.trim());
+    }
+
+    return rawChunks.map((body, idx) => {
+      const sectionHeading = `Fragmento ${idx + 1} de ${rawChunks.length}`;
+      return {
+        content: `[${categoryLabel}: ${title} | Fuente: ${filename} | ${sectionHeading}]\n${body}`,
+        metadata: {
+          sourceType,
+          documentScope: scope,
+          sourceFormat,
+          docId,
+          filename,
+          title,
+          category: categoryLabel,
+          sectionHeading,
+          chunkIndex: idx + 1,
+          totalChunks: rawChunks.length,
+          knowledgeBaseName: options?.knowledgeBaseName,
+        },
+      };
+    });
   }
 
   private unquote(val: string): string {

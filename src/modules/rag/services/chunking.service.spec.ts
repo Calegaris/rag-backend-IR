@@ -265,5 +265,46 @@ Impacto 	● Asigna las visitas
       );
     });
   });
+
+  describe('chunkGeneralDocument', () => {
+    it('should split plain text / PDF content into overlapping paragraph chunks with contextual header', () => {
+      const longText = [
+        'Primer párrafo sobre la técnica de Escenarios aplicada a dominios complejos.',
+        'Segundo párrafo detallando criterios de calidad y trazabilidad semántica entre requisitos.',
+        'Tercer párrafo con recomendaciones experimentales para evaluar la precisión de los modelos RAG.',
+      ].join('\n\n');
+
+      const chunks = service.chunkGeneralDocument('paper-2026.pdf', longText, {
+        title: 'Paper Investigación 2026',
+        scope: 'DOCUMENTACION_GENERAL',
+        sourceFormat: 'pdf',
+        knowledgeBaseName: 'Papers 2026',
+        chunkSize: 140,
+        overlap: 30,
+      });
+
+      expect(chunks.length).toBeGreaterThanOrEqual(2);
+      expect(chunks[0].content).toContain(
+        '[Documentación General: Paper Investigación 2026 | Fuente: paper-2026.pdf | Fragmento 1 de',
+      );
+      expect(chunks[0].metadata.sourceFormat).toBe('pdf');
+      expect(chunks[0].metadata.documentScope).toBe('DOCUMENTACION_GENERAL');
+      expect(chunks[0].metadata.knowledgeBaseName).toBe('Papers 2026');
+    });
+
+    it('should reuse heading-based splitting when markdown ## sections are present', () => {
+      const md = `# Guía Nueva\n\n## 1. Principios\nTodo escenario debe tener objetivo claro.\n\n## 2. Validación\nSe verifica coherencia con el LEL.`;
+      const chunks = service.chunkGeneralDocument('guia.md', md, {
+        title: 'Guía Nueva',
+        scope: 'METODOLOGIA',
+        sourceFormat: 'md',
+      });
+
+      expect(chunks).toHaveLength(2);
+      expect(chunks[0].metadata.sourceType).toBe('MARCO_TEORICO');
+      expect(chunks[0].metadata.sectionHeading).toBe('1. Principios');
+      expect(chunks[1].metadata.sectionHeading).toBe('2. Validación');
+    });
+  });
 });
 

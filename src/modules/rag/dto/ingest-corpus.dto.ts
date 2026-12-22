@@ -4,5 +4,9 @@ export class IngestCorpusDto {
   @IsString()
   @IsOptional()
   projectName?: string;
+
+  @IsString()
+  @IsOptional()
+  knowledgeBaseId?: string;
 }
 

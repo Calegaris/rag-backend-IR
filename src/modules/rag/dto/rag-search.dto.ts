@@ -21,8 +21,26 @@ export class RagSearchDto {
 
   @IsString()
   @IsOptional()
-  @IsIn(['MARCO_TEORICO', 'LEL', 'METODOLOGIA', 'LEL_DOMINIO'])
-  type?: DocType | 'MARCO_TEORICO' | 'LEL' | 'METODOLOGIA' | 'LEL_DOMINIO';
+  @IsIn([
+    'MARCO_TEORICO',
+    'LEL',
+    'METODOLOGIA',
+    'LEL_DOMINIO',
+    'DOCUMENTACION_GENERAL',
+    'ESCENARIOS_REF',
+  ])
+  type?:
+    | DocType
+    | 'MARCO_TEORICO'
+    | 'LEL'
+    | 'METODOLOGIA'
+    | 'LEL_DOMINIO'
+    | 'DOCUMENTACION_GENERAL'
+    | 'ESCENARIOS_REF';
+
+  @IsString()
+  @IsOptional()
+  knowledgeBaseId?: string;
 
   @IsString()
   @IsOptional()
